@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-kalman`: Pure-Rattle Scalar & 2D Constant-Velocity Kalman Filter + Holt-Winters Smoothing.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - `Kalman1D`: optimal recursive Bayesian estimator with innovation residual & Mahalanobis Z-score
+//! - `Kalman2D`: constant-velocity `(position, velocity)` 2x2 state-space tracker for latency/price trend
+//! - `HoltDoubleExp`: Holt's linear-trend double exponential smoothing forecaster.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+/// Scalar 1D Kalman Filter tracking a noisy time-series level with anomaly innovation Z-score.
+#[derive(Clone, Debug)]
+pub struct Kalman1D {
+    pub x: f64,
+    pub p: f64,
+    pub q: f64, // process noise variance
+    pub r: f64, // measurement noise variance
+}
+
+impl Kalman1D {
+    pub fn new(initial_x: f64, initial_p: f64, process_q: f64, meas_r: f64) -> Kalman1D {
+        Kalman1D {
+            x: initial_x,
+            p: initial_p.max(1e-9),
+            q: process_q.max(0.0),
+            r: meas_r.max(1e-9),
+        }
+    }
+
+    /// Runs predict + measurement update, returning `(updated_estimate, innovation_z_score)`.
+    pub fn update(&mut self, measurement: f64) -> (f64, f64) {
+        // Predict
+        let p_pred = self.p + self.q;
+        // Innovation
+        let y = measurement - self.x;
+        let s = p_pred + self.r;
+        let z = y / s.sqrt();
+        // Update
+        let k = p_pred / s;
+        self.x += k * y;
+        self.p = (1.0 - k) * p_pred;
+        (self.x, z)
+    }
+}
+
+/// 2-state Constant-Velocity Kalman Filter (`[level, velocity]`) with scalar observations.
+#[derive(Clone, Debug)]
+pub struct Kalman2D {
+    pub pos: f64,
+    pub vel: f64,
+    pub p: [[f64; 2]; 2],
+    pub q: f64,
+    pub r: f64,
+}
+
+impl Kalman2D {
+    pub fn new(pos0: f64, vel0: f64, q: f64, r: f64) -> Kalman2D {
+        Kalman2D {
+            pos: pos0,
+            vel: vel0,
+            p: [[1.0, 0.0], [0.0, 1.0]],
+            q: q.max(1e-9),
+            r: r.max(1e-9),
+        }
+    }
+
+    /// Predicts forward by `dt` and updates with observation `z_pos`, returning `(pos, vel)`.
+    pub fn step(&mut self, dt: f64, z_pos: f64) -> (f64, f64) {
+        // State transition F = [[1, dt], [0, 1]]
+        let pos_p = self.pos + dt * self.vel;
+        let vel_p = self.vel;
+
+        let p00 = self.p[0][0] + dt * (self.p[1][0] + self.p[0][1]) + dt * dt * self.p[1][1] + self.q * dt * dt;
+        let p01 = self.p[0][1] + dt * self.p[1][1] + self.q * dt;
+        let p10 = self.p[1][0] + dt * self.p[1][1] + self.q * dt;
+        let p11 = self.p[1][1] + self.q;
+
+        // Measurement H = [1, 0]
+        let y = z_pos - pos_p;
+        let s = p00 + self.r;
+        let k0 = p00 / s;
+        let k1 = p10 / s;
+
+        self.pos = pos_p + k0 * y;
+        self.vel = vel_p + k1 * y;
+        self.p[0][0] = (1.0 - k0) * p00;
+        self.p[0][1] = (1.0 - k0) * p01;
+        self.p[1][0] = p10 - k1 * p00;
+        self.p[1][1] = p11 - k1 * p01;
+        (self.pos, self.vel)
+    }
+
+    pub fn forecast(&self, horizon_dt: f64) -> f64 {
+        self.pos + self.vel * horizon_dt
+    }
+}
+
+/// Holt's Linear-Trend Double Exponential Smoothing forecaster.
+#[derive(Clone, Debug)]
+pub struct HoltDoubleExp {
+    alpha: f64,
+    beta: f64,
+    level: f64,
+    trend: f64,
+    count: usize,
+}
+
+impl HoltDoubleExp {
+    pub fn new(alpha: f64, beta: f64) -> HoltDoubleExp {
+        HoltDoubleExp {
+            alpha: alpha.clamp(0.01, 0.99),
+            beta: beta.clamp(0.01, 0.99),
+            level: 0.0,
+            trend: 0.0,
+            count: 0,
+        }
+    }
+
+    pub fn update(&mut self, value: f64) {
+        if self.count == 0 {
+            self.level = value;
+            self.trend = 0.0;
+        } else if self.count == 1 {
+            self.trend = value - self.level;
+            self.level = value;
+        } else {
+            let prev_l = self.level;
+            self.level = self.alpha * value + (1.0 - self.alpha) * (prev_l + self.trend);
+            self.trend = self.beta * (self.level - prev_l) + (1.0 - self.beta) * self.trend;
+        }
+        self.count += 1;
+    }
+
+    pub fn forecast(&self, steps_ahead: usize) -> f64 {
+        self.level + (steps_ahead as f64) * self.trend
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kalman_1d_2d_and_holt_double_exponential_tracking() {
+        let mut k1 = Kalman1D::new(100.0, 10.0, 0.1, 4.0);
+        for &m in &[101.0, 99.5, 100.5, 100.2, 99.8] {
+            let _ = k1.update(m);
+        }
+        let (est, z_spike) = k1.update(130.0);
+        assert!(est > 100.0 && est < 115.0);
+        assert!(z_spike > 8.0); // strong anomaly signal!
+
+        // Constant velocity ramp: x(t) = 10 + 2*t
+        let mut k2 = Kalman2D::new(10.0, 0.0, 0.05, 0.1);
+        for t in 1..=20 {
+            let _ = k2.step(1.0, 10.0 + 2.0 * (t as f64));
+        }
+        assert!((k2.vel - 2.0).abs() < 0.2);
+        assert!((k2.forecast(1.0) - 52.0).abs() < 0.5);
+
+        let mut holt = HoltDoubleExp::new(0.6, 0.4);
+        for t in 0..10 {
+            holt.update(50.0 + 3.0 * (t as f64));
+        }
+        assert!((holt.forecast(1) - 80.0).abs() < 0.5);
+    }
+}
